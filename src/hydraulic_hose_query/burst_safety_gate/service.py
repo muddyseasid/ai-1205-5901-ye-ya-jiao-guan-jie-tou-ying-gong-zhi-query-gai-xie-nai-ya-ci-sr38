@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Mapping
 
+from hydraulic_hose_query.pressure_class_norm.contracts import PressureTableSnapshot
 from hydraulic_hose_query.pressure_class_norm.service import PressureClassNormService
 
 from .burst_guard import compile_zone_windows, find_active_window_matches, parse_utc_timestamp
@@ -48,11 +49,22 @@ class BurstSafetyGateService:
         edition_id: str,
         config_hash: str,
         raw_windows: list[dict[str, Any]] | None = None,
+        pressure_overrides: Mapping[str, Mapping[str, Any]] | None = None,
     ) -> None:
-        """Drop stale window indices and rebuild index for the newly published dictionary edition."""
+        """Drop stale window indices and rebuild index for the newly published dictionary edition.
+
+        The pressure table is switched atomically in the same call so burst/impulse floors are
+        always evaluated against the same edition as the rewrite and ranking stages.
+        """
         self._window_cache.clear()
         self._active_edition_id = edition_id
         self._active_config_hash = config_hash
+        if pressure_overrides is not None:
+            self._pressure_service.invalidate_edition(
+                edition_id=edition_id, config_hash=config_hash, pressure_table=pressure_overrides
+            )
+        elif self._pressure_service.active_config_hash != config_hash:
+            self._pressure_service.invalidate_edition(edition_id=edition_id, config_hash=config_hash)
         if raw_windows is not None:
             self._window_cache[config_hash] = compile_zone_windows(raw_windows)
 
@@ -64,6 +76,7 @@ class BurstSafetyGateService:
         required_working_mpa: float = 0.0,
         timestamp_utc: str | datetime | None = None,
         enforce_mine_impulse: bool = False,
+        pressure_snapshot: PressureTableSnapshot | None = None,
     ) -> GateDecision:
         if self._active_config_hash not in self._window_cache:
             raise RuntimeError(f"Window index cache missing for config_hash {self._active_config_hash}")
@@ -73,7 +86,12 @@ class BurstSafetyGateService:
         else:
             query_dt = parse_utc_timestamp(timestamp_utc)
 
-        norm_result = self._pressure_service.normalize(series=candidate_series, dash=dash)
+        # One pinned pressure-table snapshot for the whole gate evaluation; the orchestrator
+        # passes the query-wide snapshot so rewrite, gate and ranking share a single edition.
+        snapshot = pressure_snapshot or self._pressure_service.snapshot()
+        norm_result = self._pressure_service.normalize(
+            series=candidate_series, dash=dash, snapshot=snapshot
+        )
         spec = norm_result.series_spec
         canonical_series = norm_result.canonical_series or candidate_series
 
@@ -107,6 +125,13 @@ class BurstSafetyGateService:
                 blocked_reasons.append(
                     f"Impulse cycles {spec.min_impulse_cycles} < mining floor {self._min_impulse_cycles}"
                 )
+        elif canonical_series and snapshot.is_series(canonical_series):
+            # Known hose series lacking a rating at the requested bore in this edition:
+            # it must not be accepted as a same-bore substitute.
+            blocked_reasons.append(
+                f"Series {canonical_series} has no rated spec at bore {norm_result.dash} in edition "
+                f"{snapshot.edition_id}; cannot serve as a same-bore substitute"
+            )
 
         allowed = len(blocked_reasons) == 0
         decision = "ALLOW" if allowed else ("BLOCK_WINDOW" if matches else "BLOCK_BURST_FLOOR")
@@ -121,5 +146,10 @@ class BurstSafetyGateService:
             blocked_reasons=tuple(blocked_reasons),
             burst_floor_mpa=burst_mpa,
             impulse_floor_cycles=impulse_cycles,
-            metadata={"candidate_series": canonical_series, "dash": dash},
+            metadata={
+                "candidate_series": canonical_series,
+                "dash": norm_result.dash,
+                "pressure_edition_id": snapshot.edition_id,
+                "pressure_config_hash": snapshot.config_hash,
+            },
         )

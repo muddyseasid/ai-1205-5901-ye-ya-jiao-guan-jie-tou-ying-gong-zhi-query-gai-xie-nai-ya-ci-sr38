@@ -8,6 +8,7 @@ from hydraulic_hose_query.burst_safety_gate.service import BurstSafetyGateServic
 from hydraulic_hose_query.core import HoseWalDatabase
 from hydraulic_hose_query.crimp_syngraph.service import CrimpSyngraphService
 from hydraulic_hose_query.hose_trace_journal.service import HoseTraceJournalService
+from hydraulic_hose_query.pressure_class_norm.service import PressureClassNormService
 
 from .contracts import EditionBroadcast, EditionStateSnapshot
 from .edition_registry import (
@@ -26,11 +27,13 @@ class HoseDictDeployService:
         crimp_service: CrimpSyngraphService | None = None,
         gate_service: BurstSafetyGateService | None = None,
         journal_service: HoseTraceJournalService | None = None,
+        pressure_service: PressureClassNormService | None = None,
     ) -> None:
         self._db = db
         self._crimp_service = crimp_service
         self._gate_service = gate_service
         self._journal_service = journal_service
+        self._pressure_service = pressure_service
         self._extra_hooks: list[tuple[str, Callable[[str, str, dict[str, Any]], None]]] = []
 
     def attach_subscribers(
@@ -38,6 +41,7 @@ class HoseDictDeployService:
         crimp_service: CrimpSyngraphService | None = None,
         gate_service: BurstSafetyGateService | None = None,
         journal_service: HoseTraceJournalService | None = None,
+        pressure_service: PressureClassNormService | None = None,
     ) -> None:
         if crimp_service is not None:
             self._crimp_service = crimp_service
@@ -45,6 +49,8 @@ class HoseDictDeployService:
             self._gate_service = gate_service
         if journal_service is not None:
             self._journal_service = journal_service
+        if pressure_service is not None:
+            self._pressure_service = pressure_service
 
     def register_hook(
         self,
@@ -107,6 +113,7 @@ class HoseDictDeployService:
             gate_service=self._gate_service,
             journal_service=self._journal_service,
             extra_hooks=self._extra_hooks,
+            pressure_service=self._pressure_service,
         )
         return EditionBroadcast(
             action="DEPLOY",
@@ -147,6 +154,7 @@ class HoseDictDeployService:
             gate_service=self._gate_service,
             journal_service=self._journal_service,
             extra_hooks=self._extra_hooks,
+            pressure_service=self._pressure_service,
         )
         return EditionBroadcast(
             action="ROLLBACK",

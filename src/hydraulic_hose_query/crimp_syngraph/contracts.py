@@ -56,6 +56,7 @@ class DownrateBlockReceipt:
     reason: str
     edition_id: str
     config_hash: str
+    query_dash: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -68,18 +69,32 @@ class DownrateBlockReceipt:
             "reason": self.reason,
             "edition_id": self.edition_id,
             "config_hash": self.config_hash,
+            "query_dash": self.query_dash,
         }
 
 
 @dataclass(frozen=True)
 class RewriteBranch:
-    """A single pressure-safe rewrite path in the constrained beam search tree."""
+    """A single pressure-safe rewrite path in the constrained beam search tree.
+
+    ``match_kind`` distinguishes a true same-bore substitute (``SAME_DASH``) from an
+    emergency cross-bore clue (``CROSS_DASH``). A series that has no rated spec at the
+    queried dash is flagged ``dash_spec_missing`` and can never be a same-dash substitute.
+    """
 
     path: tuple[str, ...]
     terminal_node: str
     cumulative_score: float
     min_branch_mpa: float
     relations: tuple[str, ...]
+    match_kind: str = "SAME_DASH"
+    target_dash: str | None = None
+    target_mpa: float | None = None
+    dash_spec_missing: bool = False
+
+    @property
+    def is_same_dash(self) -> bool:
+        return self.match_kind == "SAME_DASH"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -88,6 +103,10 @@ class RewriteBranch:
             "cumulative_score": round(self.cumulative_score, 4),
             "min_branch_mpa": round(self.min_branch_mpa, 2),
             "relations": list(self.relations),
+            "match_kind": self.match_kind,
+            "target_dash": self.target_dash,
+            "target_mpa": round(self.target_mpa, 2) if self.target_mpa is not None else None,
+            "dash_spec_missing": self.dash_spec_missing,
         }
 
 
@@ -103,6 +122,7 @@ class RewriteTreeResult:
     blocked_downrates: tuple[DownrateBlockReceipt, ...]
     broken_cycles: tuple[CrimpCycleAudit, ...]
     metadata: dict[str, Any] = field(default_factory=dict)
+    query_dash: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -110,6 +130,7 @@ class RewriteTreeResult:
             "config_hash": self.config_hash,
             "root_terms": list(self.root_terms),
             "required_mpa": round(self.required_mpa, 2),
+            "query_dash": self.query_dash,
             "branches": [branch.to_dict() for branch in self.branches],
             "blocked_downrates": [item.to_dict() for item in self.blocked_downrates],
             "broken_cycles": [cyc.to_dict() for cyc in self.broken_cycles],

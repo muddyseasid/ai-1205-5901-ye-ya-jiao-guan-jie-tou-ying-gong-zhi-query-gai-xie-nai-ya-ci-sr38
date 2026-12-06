@@ -117,3 +117,60 @@ class TestHoseDictDeploy(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestPressureDictionaryBroadcast(unittest.TestCase):
+    """Pressure-dictionary reissues ride the same edition broadcast and invalidate the pressure table."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.db = HoseWalDatabase(Path(self._tmp.name) / "pressure_broadcast.db")
+        self.press_base = {
+            "EN856_4SP": {"working_mpa": {"12": 35.0}, "burst_ratio": 4.0, "min_impulse_cycles": 400000},
+        }
+        self.press_new = {
+            "EN856_4SP": {"working_mpa": {"12": 44.0}, "burst_ratio": 4.0, "min_impulse_cycles": 400000},
+        }
+        self.payload = {
+            "synonym_edges": [],
+            "mining_zone_windows": [],
+            "catalog_items": [{"sku": "HS-4SP-12-M30", "series": "EN856_4SP", "dash": "12"}],
+            "policies": {},
+            "pressure_table": self.press_base,
+        }
+        self.deploy = HoseDictDeployService(self.db)
+        self.state = self.deploy.seed_if_empty("v1", self.payload)
+        from hydraulic_hose_query.pressure_class_norm import PressureClassNormService
+
+        self.press = PressureClassNormService(
+            pressure_overrides=self.press_base,
+            edition_id=self.state.active_edition_id,
+            config_hash=self.state.config_hash,
+        )
+        self.deploy.attach_subscribers(pressure_service=self.press)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_deploy_with_pressure_table_switches_pressure_and_hash(self) -> None:
+        new_payload = dict(self.payload)
+        new_payload["pressure_table"] = self.press_new
+        broadcast = self.deploy.deploy_edition("v2", new_payload, expected_revision=1, operator="chief")
+        self.assertIn("pressure_class_norm", broadcast.notified_modules)
+        self.assertEqual(self.press.active_config_hash, broadcast.config_hash)
+        self.assertEqual(self.press.snapshot().lookup_mpa("EN856_4SP", "12"), 44.0)
+
+    def test_config_hash_changes_with_pressure_table(self) -> None:
+        from hydraulic_hose_query.hose_dict_deploy.edition_registry import preview_config_hash
+
+        h_base = preview_config_hash(self.payload, "v2")
+        new_payload = dict(self.payload)
+        new_payload["pressure_table"] = self.press_new
+        h_new = preview_config_hash(new_payload, "v2")
+        self.assertNotEqual(h_base, h_new)
+
+    def test_invalid_pressure_table_rejected(self) -> None:
+        bad = dict(self.payload)
+        bad["pressure_table"] = {"EN856_4SP": {"working_mpa": {}}}
+        with self.assertRaises(ValueError):
+            self.deploy.deploy_edition("v-bad", bad, expected_revision=1)

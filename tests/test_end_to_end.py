@@ -167,3 +167,102 @@ class TestEndToEndPipeline(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestPressureEditionSwitchEndToEnd(unittest.TestCase):
+    """A pressure dictionary reissue must switch rewrite AND ranking to the new table at once,
+    and a single query must read exactly one pressure edition."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.db_path = Path(self._tmp.name) / "pressure_swap.db"
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _four_sp_12_rating(self, result: dict) -> float | None:
+        for cand in result["score_result"]["candidates"]:
+            if cand["candidate_id"] == "HS-4SP-12-M30":
+                return cand["working_mpa"]
+        return None
+
+    def test_pressure_reissue_switches_rewrite_and_ranking_together(self) -> None:
+        orch = HoseQueryOrchestrator(db_path=self.db_path)
+        initial_hash = orch.pressure.active_config_hash
+        pre = orch.process_query(
+            "掘进机 4SP-12 42MPa", zone_id="mine-neimeng-02",
+            query_id="PRE", timestamp_utc="2026-12-05T10:00:00Z",
+        )
+        self.assertEqual(pre["score_result"]["pressure_config_hash"], initial_hash)
+        self.assertEqual(self._four_sp_12_rating(pre), 35.0)
+        self.assertIs(pre["score_result"]["candidates"][
+            [c["candidate_id"] for c in pre["score_result"]["candidates"]].index("HS-4SP-12-M30")
+        ]["pressure_ok"], False)
+
+        new_table = json.loads(json.dumps(orch.pressure.snapshot().to_dict()["table"]))
+        new_table["EN856_4SP"]["working_mpa"]["12"] = 44.0
+        broadcast = orch.deploy_dictionary(
+            edition_id="v2026.12.05-pressure-reissue", operator="chief-eng", pressure_table=new_table,
+        )
+        new_hash = broadcast["config_hash"]
+        self.assertNotEqual(new_hash, initial_hash)
+        self.assertIn("pressure_class_norm", broadcast["notified_modules"])
+        for module in (orch.pressure, orch.crimp_graph, orch.safety_gate, orch.journal):
+            self.assertEqual(module.active_config_hash, new_hash)
+
+        post = orch.process_query(
+            "掘进机 4SP-12 42MPa", zone_id="mine-neimeng-02",
+            query_id="POST", timestamp_utc="2026-12-05T10:00:00Z",
+        )
+        # Rewrite and ranking both switched to the same new pressure table in one step.
+        self.assertEqual(post["rewrite_tree"]["metadata"]["pressure_config_hash"], new_hash)
+        self.assertEqual(post["score_result"]["pressure_config_hash"], new_hash)
+        self.assertEqual(self._four_sp_12_rating(post), 44.0)
+        self.assertIs(
+            [c for c in post["score_result"]["candidates"] if c["candidate_id"] == "HS-4SP-12-M30"][0]["pressure_ok"],
+            True,
+        )
+
+    def test_rollback_restores_previous_pressure_table(self) -> None:
+        orch = HoseQueryOrchestrator(db_path=self.db_path)
+        base_hash = orch.pressure.active_config_hash
+        new_table = json.loads(json.dumps(orch.pressure.snapshot().to_dict()["table"]))
+        new_table["EN856_4SP"]["working_mpa"]["12"] = 44.0
+        orch.deploy_dictionary(edition_id="v-bump", operator="chief", pressure_table=new_table)
+        orch.rollback_dictionary("v2026.12.01-base", operator="oncall")
+        self.assertEqual(orch.pressure.active_config_hash, base_hash)
+        restored = orch.process_query(
+            "掘进机 4SP-12 42MPa", zone_id="mine-neimeng-02",
+            query_id="AFTER-ROLLBACK", timestamp_utc="2026-12-05T10:00:00Z",
+        )
+        self.assertEqual(restored["score_result"]["pressure_config_hash"], base_hash)
+        self.assertEqual(self._four_sp_12_rating(restored), 35.0)
+
+    def test_query_uses_single_pressure_snapshot(self) -> None:
+        """Every stage of one query reports the same pressure edition, even across a live swap."""
+        orch = HoseQueryOrchestrator(db_path=self.db_path)
+        res = orch.process_query(
+            "采煤机 4SH-12 42MPa", zone_id="mine-shanxi-01",
+            query_id="SINGLE-VERSION", timestamp_utc="2026-12-05T12:00:00Z",
+        )
+        tree_hash = res["rewrite_tree"]["metadata"]["pressure_config_hash"]
+        self.assertEqual(tree_hash, orch.pressure.active_config_hash)
+        self.assertEqual(res["gate_decision"]["metadata"]["pressure_config_hash"], tree_hash)
+        self.assertEqual(res["score_result"]["pressure_config_hash"], tree_hash)
+
+    def test_cross_bore_hint_survives_but_missing_spec_is_not_same_dash(self) -> None:
+        """Bore-16 4SH rated 38 < required 42: it stays visible as a cross-bore clue, not a same-dash pick."""
+        orch = HoseQueryOrchestrator(db_path=self.db_path)
+        res = orch.process_query(
+            "采煤机主进液 4SH-16 42MPa", zone_id="mine-shanxi-01",
+            query_id="BORE16", timestamp_utc="2026-12-05T10:00:00Z",
+        )
+        cands = {c["candidate_id"]: c for c in res["score_result"]["candidates"]}
+        same = cands["HS-4SH-16-BSPP1"]
+        cross = cands["HS-4SH-12-JIC106"]
+        self.assertTrue(same["same_dash"])
+        self.assertIs(same["pressure_ok"], False)
+        self.assertFalse(cross["same_dash"])
+        self.assertIs(cross["pressure_ok"], True)
+        # Same-bore part (even at reduced pressure) outranks the cross-bore adequate part.
+        self.assertEqual(same["rank"], 1)

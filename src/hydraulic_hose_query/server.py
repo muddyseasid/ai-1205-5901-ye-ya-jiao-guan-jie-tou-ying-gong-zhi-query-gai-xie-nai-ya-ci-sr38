@@ -129,6 +129,7 @@ class HoseRequestHandler(BaseHTTPRequestHandler):
                         expected_revision=body.get("expected_revision"),
                         extra_edges=body.get("extra_edges"),
                         extra_windows=body.get("extra_windows"),
+                        pressure_table=body.get("pressure_table"),
                         reason=str(body.get("reason", "api dictionary publish")),
                     )
                 self._send_json(HTTPStatus.OK, result)

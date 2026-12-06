@@ -33,3 +33,11 @@
 - `sample_data/hose_fitting_catalog.json`：定义矿用液压胶管 SKU（`sku`, `series`, `dash`, `dn_mm`, `thread_spec`, `metric_equiv`, `working_mpa`, `burst_mpa`, `impulse_cycles`, `crimp_sleeve`）及扣压同义边。
 - `sample_data/mining_queries.json`：定义矿山采煤机、掘进机、液压支架查询样本与非液压域 OOD 样本。
 - `sample_data/dirty_hose_edges.json`：定义同义词环、高耐压向低耐压错代边、半开 UTC 边界查询与 `±500` 极端 logits 样本。
+- `configs/hose_query_defaults.json` 的 `pressure_standards`：作为初始版本的 `pressure_table` 随种子词典一并落库；发版时可整表替换（见 1.4）。
+- `configs/hose_safety_policies.json`：矿区召回/停用窗口与 4:1 爆破安全策略。
+
+## 3. 版本载荷中的 `pressure_table`（1.4）
+
+- 词典载荷 `payload_json` 可含可选字段 `pressure_table`，结构为 `{series: {working_mpa | working_mpa_by_dash, burst_ratio, min_impulse_cycles, sae_alias}}`。
+- 该字段参与 `config_hash` 规范化哈希；存在即**整表生效**，表中缺席的系列视为无该版本规格，绝不回落到内置 `SERIES_PRESSURE_TABLE`。
+- 缺省时回落内置表；`PressureClassNormService.invalidate_edition` 整表替换快照，发版广播按此一次性切换改写与排序所读压力表。

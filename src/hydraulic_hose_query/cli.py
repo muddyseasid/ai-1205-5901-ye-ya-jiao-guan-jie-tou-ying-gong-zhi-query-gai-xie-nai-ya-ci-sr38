@@ -27,6 +27,17 @@ def load_json_file(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def _build_catalog_dash_index(catalog_items: list[dict[str, Any]]) -> dict[str, str]:
+    """Map a catalog SKU to its dash size so ranking can compare it to the query bore."""
+    index: dict[str, str] = {}
+    for item in catalog_items:
+        sku = item.get("sku")
+        dash = item.get("dash")
+        if sku is not None and dash is not None:
+            index[str(sku)] = str(dash)
+    return index
+
+
 class HoseQueryOrchestrator:
     """Wires M1..M7 into an end-to-end query rewrite and dictionary deployment runtime."""
 
@@ -54,12 +65,16 @@ class HoseQueryOrchestrator:
         if extra_synonym_edges:
             seed_edges.extend(extra_synonym_edges)
 
+        # The seed edition carries the pressure table explicitly so every edition (and its
+        # config_hash) is a self-contained pressure snapshot — hot-swapping or rolling back one
+        # table can never partially leak the built-in table.
         seed_payload = {
             "edition_id": str(defaults.get("default_edition_id", "v2026.12.01-base")),
             "synonym_edges": seed_edges,
             "mining_zone_windows": list(policies.get("mining_zone_windows", [])),
             "catalog_items": list(catalog_doc.get("catalog_items", [])),
             "policies": policies,
+            "pressure_table": dict(defaults.get("pressure_standards", {})),
         }
 
         self.deploy_service = HoseDictDeployService(db=self.db)
@@ -69,9 +84,14 @@ class HoseQueryOrchestrator:
         )
         active_payload = self.deploy_service.get_active_payload()
         self._catalog_items: list[dict[str, Any]] = list(active_payload.get("catalog_items", []))
+        self._catalog_dash_index = _build_catalog_dash_index(self._catalog_items)
 
         self.lexer = HoseFittingLexerService()
-        self.pressure = PressureClassNormService()
+        self.pressure = PressureClassNormService(
+            pressure_overrides=active_payload.get("pressure_table"),
+            edition_id=state.active_edition_id,
+            config_hash=state.config_hash,
+        )
         beam_cfg = defaults.get("beam_search", {})
         self.crimp_graph = CrimpSyngraphService(
             synonym_edges=list(active_payload.get("synonym_edges", [])),
@@ -104,11 +124,13 @@ class HoseQueryOrchestrator:
             crimp_service=self.crimp_graph,
             gate_service=self.safety_gate,
             journal_service=self.journal,
+            pressure_service=self.pressure,
         )
         self.deploy_service.register_hook("catalog_cache", self._refresh_catalog)
 
     def _refresh_catalog(self, _edition_id: str, _config_hash: str, payload: dict[str, Any]) -> None:
         self._catalog_items = list(payload.get("catalog_items", []))
+        self._catalog_dash_index = _build_catalog_dash_index(self._catalog_items)
 
     def process_query(
         self,
@@ -119,6 +141,11 @@ class HoseQueryOrchestrator:
         override_logits: Sequence[float] | None = None,
     ) -> dict[str, Any]:
         lex = self.lexer.tokenize(raw_query)
+
+        # Pin exactly one pressure-table edition for the whole query. Rewrite, gating and
+        # ranking all read from ``snapshot``; a concurrent deploy/rollback cannot mix tables.
+        snapshot = self.pressure.snapshot()
+
         primary_series = lex.detected_series[0] if lex.detected_series else None
         p_val: float | None = None
         p_unit: str | None = None
@@ -133,28 +160,32 @@ class HoseQueryOrchestrator:
             dash=lex.detected_dash,
             pressure_value=p_val,
             pressure_unit=p_unit,
+            snapshot=snapshot,
         )
         req_mpa = norm.envelope.working_mpa if norm.envelope else 0.0
         if norm.series_spec is not None:
             req_mpa = max(req_mpa, norm.series_spec.working_mpa)
 
-        tree = self.crimp_graph.rewrite_from_lexer(lex, required_mpa=req_mpa)
+        tree = self.crimp_graph.rewrite_from_lexer(lex, required_mpa=req_mpa, pressure_snapshot=snapshot)
         candidate_series = primary_series or (
             tree.branches[0].terminal_node if tree.branches else "UNKNOWN"
         )
         gate = self.safety_gate.evaluate_candidate(
             zone_id=zone_id,
             candidate_series=candidate_series,
-            dash=norm.dash or "12",
+            dash=norm.dash or lex.detected_dash or "12",
             required_working_mpa=req_mpa,
             timestamp_utc=timestamp_utc,
             enforce_mine_impulse=True,
+            pressure_snapshot=snapshot,
         )
         score = self.scorer.score_pipeline_candidates(
             lexer_result=lex,
             rewrite_result=tree,
             catalog_items=self._catalog_items,
             override_logits=override_logits,
+            pressure_snapshot=snapshot,
+            catalog_dash_index=self._catalog_dash_index,
         )
         audit = self.journal.record_execution(
             query_id=query_id,
@@ -175,6 +206,7 @@ class HoseQueryOrchestrator:
         extra_edges: list[dict[str, Any]] | None = None,
         extra_windows: list[dict[str, Any]] | None = None,
         reason: str = "dictionary edition publish",
+        pressure_table: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         state = self.deploy_service.current_state()
         rev = state.revision if expected_revision is None else expected_revision
@@ -183,6 +215,10 @@ class HoseQueryOrchestrator:
             payload["synonym_edges"] = list(payload["synonym_edges"]) + list(extra_edges)
         if extra_windows:
             payload["mining_zone_windows"] = list(payload["mining_zone_windows"]) + list(extra_windows)
+        if pressure_table is not None:
+            # Reissue the whole pressure dictionary in one edition; downstream modules switch
+            # their rewrite and ranking ratings to it atomically in the same broadcast.
+            payload["pressure_table"] = dict(pressure_table)
         broadcast = self.deploy_service.deploy_edition(
             edition_id=edition_id,
             raw_payload=payload,

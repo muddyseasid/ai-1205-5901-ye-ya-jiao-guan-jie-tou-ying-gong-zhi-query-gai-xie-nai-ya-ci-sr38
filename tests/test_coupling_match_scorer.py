@@ -91,3 +91,78 @@ class TestCouplingMatchScorer(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestDashAndPressureTierRanking(unittest.TestCase):
+    """Ranking tiers: same-bore first when only dash differs; adequate first when only pressure differs."""
+
+    def setUp(self) -> None:
+        self.scorer = CouplingMatchScorerService()
+
+    def test_same_bore_outranks_cross_bore_when_only_dash_differs(self) -> None:
+        """Identical ratings, differing dash: the same-bore candidate ranks first despite a lower logit."""
+        res = self.scorer.score_raw_logits(
+            candidate_ids=["CROSS", "SAME"],
+            logits=[0.9, 0.6],
+            has_hydraulic_anchor=True,
+            candidate_dash=["16", "12"],
+            candidate_mpa=[50.0, 50.0],
+            query_dash="12",
+            required_mpa=40.0,
+            ood_energy_threshold=100.0,
+        )
+        self.assertEqual(res.candidates[0].candidate_id, "SAME")
+        self.assertTrue(res.candidates[0].same_dash)
+        self.assertFalse(res.candidates[1].same_dash)
+        self.assertTrue(res.decimal_sum_ok)
+
+    def test_pressure_adequate_outranks_inadequate_when_only_pressure_differs(self) -> None:
+        """Same bore, differing ratings: the adequate candidate ranks first despite a lower logit."""
+        res = self.scorer.score_raw_logits(
+            candidate_ids=["LOW", "OK"],
+            logits=[0.9, 0.5],
+            has_hydraulic_anchor=True,
+            candidate_dash=["12", "12"],
+            candidate_mpa=[21.5, 42.0],
+            query_dash="12",
+            required_mpa=42.0,
+            ood_energy_threshold=100.0,
+        )
+        self.assertEqual(res.candidates[0].candidate_id, "OK")
+        self.assertTrue(res.candidates[0].pressure_ok)
+        self.assertFalse(res.candidates[1].pressure_ok)
+        self.assertTrue(res.decimal_sum_ok)
+
+    def test_probability_within_tier_is_not_distorted(self) -> None:
+        """Within a tier the underlying probability ordering is preserved."""
+        res = self.scorer.score_raw_logits(
+            candidate_ids=["A", "B"],
+            logits=[0.8, 0.3],
+            has_hydraulic_anchor=True,
+            ood_energy_threshold=100.0,
+        )
+        # Same dash and pressure remain None -> single tier, ordered by probability.
+        self.assertEqual(res.candidates[0].candidate_id, "A")
+        self.assertIsNone(res.candidates[0].same_dash)
+        self.assertIsNone(res.candidates[0].pressure_ok)
+
+    def test_result_records_pressure_edition_identity(self) -> None:
+        res = self.scorer.score_raw_logits(
+            candidate_ids=["C1"],
+            logits=[1.0],
+            has_hydraulic_anchor=True,
+            candidate_dash=["12"],
+            candidate_mpa=[42.0],
+            query_dash="12",
+            required_mpa=42.0,
+            pressure_edition_id="ed-9",
+            pressure_config_hash="h9",
+            ood_energy_threshold=100.0,
+        )
+        self.assertEqual(res.pressure_edition_id, "ed-9")
+        self.assertEqual(res.pressure_config_hash, "h9")
+        self.assertEqual(res.query_dash, "12")
+
+    def test_mismatched_feature_columns_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            self.scorer.score_raw_logits(["A", "B"], [1.0, 2.0], candidate_dash=["12"])

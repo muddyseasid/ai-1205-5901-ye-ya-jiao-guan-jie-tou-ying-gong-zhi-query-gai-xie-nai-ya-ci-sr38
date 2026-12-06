@@ -33,12 +33,17 @@
 | 极端得分数值溢出稳定性 | `±500` 极端 logits 直接指数化导致溢出或全零下溢 | 使用局部极值平移 LogSumExp/Softmax 并执行 Decimal 和校验 | `src/hydraulic_hose_query/coupling_match_scorer/coupling_scorer.py:10` | `tests/test_coupling_match_scorer.py::TestCouplingMatchScorer::test_shifted_logsumexp_extreme_logits_and_decimal_check` |
 | 置信度校准与分布外拒识 | 非液压域检索被 Softmax 强行归一化输出高分候选 | 基于 Helmholtz 自由能阈值与领域锚点联合拒识 OOD 查询 | `src/hydraulic_hose_query/coupling_match_scorer/service.py:31` | `tests/test_coupling_match_scorer.py::TestCouplingMatchScorer::test_free_energy_ood_rejects_non_hydraulic_query` |
 | 多字节混排与偏移映射保真 | 全角符号与零宽字符清洗破坏原始字符及 UTF-8 字节坐标对齐 | 逐字符构建映射表并校验原串切片与字节区间一致性 | `src/hydraulic_hose_query/hose_fitting_lexer/fitting_scanner.py:125` | `tests/test_hose_fitting_lexer.py::TestHoseFittingLexer::test_fullwidth_zero_width_utf8_byte_offsets` |
-| 束搜索预算与合法序列约束 | 查询改写将高压胶管/接头替换为低耐压型号引发爆管风险 | 在束搜索扩展阶段阻断 `dst_mpa < src_mpa` 边并留存拦截凭证 | `src/hydraulic_hose_query/crimp_syngraph/crimp_graph.py:138` | `tests/test_crimp_syngraph.py::TestCrimpSyngraph::test_blocks_high_to_low_pressure_downrate` |
-| 版本与参数变更缓存自动失效 | 词典发版或回滚后旧缓存继续生效 | 计算规范载荷 `config_hash` 并广播失效至图谱、门禁与审计汇总模块 | `src/hydraulic_hose_query/hose_dict_deploy/service.py:83` | `tests/test_end_to_end.py::TestEndToEndPipeline::test_version_propagation_across_modules` |
+| 束搜索预算与合法序列约束 | 查询改写将高压胶管/接头替换为低耐压型号引发爆管风险 | 在束搜索扩展阶段按**查询通径**读取额定耐压，阻断 `dst_mpa < src_mpa` 或低于 `required_mpa` 的边并留存拦截凭证 | `src/hydraulic_hose_query/crimp_syngraph/crimp_graph.py:145` | `tests/test_crimp_syngraph.py::TestDashAwarePressureGuard::test_cross_dash_same_series_downrate_is_blocked` |
+| 换通径耐压跌落 | 同系列换通径后额定耐压差一截，按单一图级耐压查会漏拦或错装 | 每条候选按查询通径查 `lookup_mpa`（不跨通径回退），不足即拦截；缺该通径规格者标 `dash_spec_missing`，仅作 `CROSS_DASH` 线索 | `src/hydraulic_hose_query/pressure_class_norm/contracts.py`、`crimp_graph.py:145` | `tests/test_pressure_class_norm.py::TestPressureTableSnapshot::test_lookup_never_substitutes_other_dash`、`tests/test_crimp_syngraph.py::TestDashAwarePressureGuard::test_series_missing_queried_dash_is_not_same_dash_substitute` |
+| 目录候选排序失真 | 只差通径/耐压的候选被混排，同径达标件沉底 | 分层排序：仅差通径时同径件先、仅差耐压时达标件先；分层不改 Softmax 概率 | `src/hydraulic_hose_query/coupling_match_scorer/service.py` | `tests/test_coupling_match_scorer.py::TestDashAndPressureTierRanking` |
+| 耐压词典换版一致性 | 发版/回滚时改写与排序读到不同压力表，或同次查询混用两版 | 载荷携带整张 `pressure_table` 并入 `config_hash`；发版广播先切压力表再切图谱；查询起始钉死单版 `PressureTableSnapshot` | `src/hydraulic_hose_query/hose_dict_deploy/edition_registry.py:60`、`src/hydraulic_hose_query/pressure_class_norm/service.py` | `tests/test_end_to_end.py::TestPressureEditionSwitchEndToEnd::test_pressure_reissue_switches_rewrite_and_ranking_together`、`::test_query_uses_single_pressure_snapshot` |
+| 版本与参数变更缓存自动失效 | 词典发版或回滚后旧缓存继续生效 | 计算规范载荷 `config_hash` 并广播失效至压力表、图谱、门禁与审计汇总模块 | `src/hydraulic_hose_query/hose_dict_deploy/service.py:83` | `tests/test_end_to_end.py::TestEndToEndPipeline::test_version_propagation_across_modules` |
 
 ## 4. 核心不变式与一致性约束
 
-- **版本与缓存一致性**：每次策略、词典、特征契约或权限配置发生发布或回滚，均生成确定性配置指纹并同步失效关联子系统缓存。
+- **版本与缓存一致性**：每次策略、词典、特征契约或权限配置发生发布或回滚，均生成确定性配置指纹并同步失效关联子系统缓存；压力表的切换与图谱/门禁/审计在同一广播内完成。
+- **单次查询单版本**：一次查询内所有耐压读取（归一、改写、门禁、排序）均来自同一个 `PressureTableSnapshot`，不会混用两版压力表。
+- **同径优先与耐压达标优先**：候选仅差通径时同径件排前，仅差耐压时达标件排前；缺该查询通径规格的系列不得计为同径替代。分层只调整名次，不改变 Softmax 概率守恒。
 - **并发写原子性**：所有状态切换均在 SQLite WAL 事务内执行版本校验与原子落盘，过期提交直接拒绝并保留错误码。
 - **数值与边界稳定性**：概率归一化、方差归约与空集指标计算均经过极端值保护，确保无 `NaN` / `Inf` 或除零异常。
 

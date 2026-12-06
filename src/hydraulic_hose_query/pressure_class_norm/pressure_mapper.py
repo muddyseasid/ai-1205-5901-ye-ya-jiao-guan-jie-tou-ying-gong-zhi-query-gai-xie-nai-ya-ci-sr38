@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from decimal import Decimal, ROUND_HALF_UP
+from typing import Any, Mapping
 
-from .contracts import PressureEnvelope, SeriesSpec
+from .contracts import PressureEnvelope, SeriesSpec, build_pressure_snapshot
 
 PSI_TO_MPA = Decimal("0.006894757")
 BAR_TO_MPA = Decimal("0.1")
@@ -56,6 +57,41 @@ def canonicalize_series_name(series: str) -> str:
     return STANDARD_ALIAS_MAP.get(cleaned, cleaned)
 
 
+def normalize_pressure_table(
+    raw_table: Mapping[str, Mapping[str, Any]] | None,
+    edition_id: str,
+    config_hash: str,
+):
+    """Normalize an edition-supplied pressure table into a query-pinned snapshot.
+
+    When an edition ships its own table, it is authoritative as a whole: series absent from
+    the edition are absent from the snapshot, so a hot-swap can never leak the built-in table.
+    Both the config-style ``working_mpa_by_dash`` and the runtime ``working_mpa`` key are read.
+    """
+    if raw_table is None:
+        source: Mapping[str, Mapping[str, Any]] = SERIES_PRESSURE_TABLE
+    else:
+        source = raw_table
+
+    normalized: dict[str, dict[str, Any]] = {}
+    for series, entry in source.items():
+        if not isinstance(entry, Mapping):
+            continue
+        canon = canonicalize_series_name(str(series))
+        mpa_map = entry.get("working_mpa")
+        if mpa_map is None:
+            mpa_map = entry.get("working_mpa_by_dash", {})
+        if not isinstance(mpa_map, Mapping):
+            mpa_map = {}
+        normalized[canon] = {
+            "sae_alias": str(entry.get("sae_alias", canon)),
+            "min_impulse_cycles": int(entry.get("min_impulse_cycles", 200000)),
+            "burst_ratio": float(entry.get("burst_ratio", DEFAULT_BURST_RATIO)),
+            "working_mpa": {str(dash): float(mpa) for dash, mpa in mpa_map.items()},
+        }
+    return build_pressure_snapshot(edition_id=edition_id, config_hash=config_hash, table=normalized)
+
+
 def convert_to_envelope(value: float, unit: str, burst_ratio: float = DEFAULT_BURST_RATIO) -> PressureEnvelope:
     """Convert MPa, PSI, or bar to a unified PressureEnvelope with 4:1 burst safety floor."""
     if value <= 0:
@@ -95,16 +131,20 @@ def convert_to_envelope(value: float, unit: str, burst_ratio: float = DEFAULT_BU
 def lookup_series_spec(
     series: str,
     dash: str = "12",
-    overrides: dict[str, dict[str, object]] | None = None,
+    overrides: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> SeriesSpec | None:
     canon = canonicalize_series_name(series)
-    table = overrides if overrides else SERIES_PRESSURE_TABLE
-    entry = table.get(canon)
-    if entry is None:
+    raw_entry = (overrides if overrides else SERIES_PRESSURE_TABLE).get(canon)
+    if raw_entry is None:
         return None
-    dash_key = dash.strip().lstrip("-").zfill(2)
-    mpa_map = entry.get("working_mpa", {})
-    if not isinstance(mpa_map, dict) or dash_key not in mpa_map:
+    entry: dict[str, Any] = dict(raw_entry)
+    mpa_map = entry.get("working_mpa")
+    if mpa_map is None:
+        mpa_map = entry.get("working_mpa_by_dash", {})
+    if not isinstance(mpa_map, dict):
+        return None
+    dash_key = normalize_dash(dash)
+    if dash_key not in mpa_map:
         return None
     working_mpa = float(mpa_map[dash_key])
     ratio = float(entry.get("burst_ratio", DEFAULT_BURST_RATIO))
@@ -121,11 +161,21 @@ def lookup_series_spec(
     )
 
 
-def infer_min_compliant_series(required_working_mpa: float, dash: str = "12") -> list[SeriesSpec]:
+def normalize_dash(dash: str) -> str:
+    """Normalize a dash size string to its two-digit table key (``-12`` / ``12`` -> ``12``)."""
+    return str(dash).strip().lstrip("-").zfill(2)
+
+
+def infer_min_compliant_series(
+    required_working_mpa: float,
+    dash: str = "12",
+    table: Mapping[str, Mapping[str, Any]] | None = None,
+) -> list[SeriesSpec]:
     """Return all standard series at the given dash size that satisfy working_mpa >= required."""
+    source = table if table is not None else SERIES_PRESSURE_TABLE
     matches: list[SeriesSpec] = []
-    for series_name in SERIES_PRESSURE_TABLE:
-        spec = lookup_series_spec(series_name, dash=dash)
+    for series_name in source:
+        spec = lookup_series_spec(series_name, dash=dash, overrides=source)
         if spec is not None and spec.working_mpa >= required_working_mpa:
             matches.append(spec)
     matches.sort(key=lambda item: (item.working_mpa, item.min_impulse_cycles))

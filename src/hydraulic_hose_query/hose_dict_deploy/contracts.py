@@ -15,15 +15,19 @@ class DictionaryEditionPayload:
     mining_zone_windows: tuple[dict[str, Any], ...]
     catalog_items: tuple[dict[str, Any], ...]
     policies: dict[str, Any] = field(default_factory=dict)
+    pressure_table: dict[str, Any] | None = None
 
     def to_canonical_dict(self) -> dict[str, Any]:
-        return {
+        payload = {
             "edition_id": self.edition_id,
             "synonym_edges": [dict(edge) for edge in self.synonym_edges],
             "mining_zone_windows": [dict(win) for win in self.mining_zone_windows],
             "catalog_items": [dict(item) for item in self.catalog_items],
             "policies": dict(self.policies),
         }
+        if self.pressure_table is not None:
+            payload["pressure_table"] = dict(self.pressure_table)
+        return payload
 
 
 @dataclass(frozen=True)

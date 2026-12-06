@@ -136,3 +136,27 @@ class TestBurstSafetyGate(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestGateDashSpecPresence(unittest.TestCase):
+    """A known series lacking a rating at the queried bore cannot be accepted as a same-bore part."""
+
+    def test_missing_bore_spec_is_blocked(self) -> None:
+        from hydraulic_hose_query.pressure_class_norm import PressureClassNormService
+
+        press = PressureClassNormService(
+            pressure_overrides={"EN856_4SH": {"working_mpa": {"12": 42.0}, "burst_ratio": 4.0}},
+            edition_id="ed-gate", config_hash="hgate",
+        )
+        gate = BurstSafetyGateService([], edition_id="ed-gate", config_hash="hgate", pressure_service=press)
+        res = gate.evaluate_candidate(
+            zone_id="mine-other-99",
+            candidate_series="EN856_4SH",
+            dash="16",  # no -16 rating in this edition
+            required_working_mpa=40.0,
+            timestamp_utc="2026-12-05T10:00:00Z",
+        )
+        self.assertFalse(res.allowed)
+        self.assertEqual(res.decision, "BLOCK_BURST_FLOOR")
+        self.assertTrue(any("no rated spec at bore 16" in r for r in res.blocked_reasons))
+        self.assertEqual(res.metadata["dash"], "16")

@@ -8,6 +8,7 @@ from hydraulic_hose_query.burst_safety_gate.service import BurstSafetyGateServic
 from hydraulic_hose_query.core import HoseWalDatabase, compute_canonical_hash
 from hydraulic_hose_query.crimp_syngraph.service import CrimpSyngraphService
 from hydraulic_hose_query.hose_trace_journal.service import HoseTraceJournalService
+from hydraulic_hose_query.pressure_class_norm.service import PressureClassNormService
 
 from .contracts import DictionaryEditionPayload, EditionBroadcast, EditionStateSnapshot
 
@@ -26,6 +27,16 @@ def validate_edition_payload(raw_payload: dict[str, Any], edition_id: str) -> Di
     policies = raw_payload.get("policies", {})
     if not isinstance(policies, dict):
         raise ValueError("Dictionary policies must be a JSON object")
+    pressure_table = raw_payload.get("pressure_table")
+    if pressure_table is not None:
+        if not isinstance(pressure_table, dict):
+            raise ValueError("Dictionary pressure_table must be a JSON object when provided")
+        for series_name, entry in pressure_table.items():
+            if not isinstance(entry, dict):
+                raise ValueError(f"Pressure table entry for {series_name!r} must be an object")
+            mpa_map = entry.get("working_mpa", entry.get("working_mpa_by_dash"))
+            if not isinstance(mpa_map, dict) or not mpa_map:
+                raise ValueError(f"Pressure table entry for {series_name!r} must define working pressures")
 
     return DictionaryEditionPayload(
         edition_id=edition_id,
@@ -33,6 +44,7 @@ def validate_edition_payload(raw_payload: dict[str, Any], edition_id: str) -> Di
         mining_zone_windows=tuple(dict(item) for item in windows),
         catalog_items=tuple(dict(item) for item in catalog),
         policies=dict(policies),
+        pressure_table=dict(pressure_table) if pressure_table is not None else None,
     )
 
 
@@ -44,14 +56,29 @@ def fanout_invalidation(
     gate_service: BurstSafetyGateService | None,
     journal_service: HoseTraceJournalService | None,
     extra_hooks: list[tuple[str, Callable[[str, str, dict[str, Any]], None]]],
+    pressure_service: PressureClassNormService | None = None,
 ) -> tuple[str, ...]:
-    """Propagate config_hash invalidation across crimp_syngraph, burst_safety_gate, and journal."""
+    """Propagate config_hash invalidation across crimp_syngraph, burst_safety_gate, and journal.
+
+    The pressure dictionary is invalidated first so the new rating table is in force before
+    the synonym graph re-derives episode pressure floors from it. Downstream modules receive
+    a full pressure-table replacement (or reset to the built-in table when the edition omits
+    one) so rewrites and ranking always share exactly one pressure edition.
+    """
     notified: list[str] = []
+    if pressure_service is not None:
+        pressure_service.invalidate_edition(
+            edition_id=edition_id,
+            config_hash=config_hash,
+            pressure_table=payload.get("pressure_table"),
+        )
+        notified.append("pressure_class_norm")
     if crimp_service is not None:
         crimp_service.invalidate_edition(
             edition_id=edition_id,
             config_hash=config_hash,
             synonym_edges=list(payload.get("synonym_edges", [])),
+            pressure_overrides=payload.get("pressure_table"),
         )
         notified.append("crimp_syngraph")
     if gate_service is not None:
@@ -59,6 +86,7 @@ def fanout_invalidation(
             edition_id=edition_id,
             config_hash=config_hash,
             raw_windows=list(payload.get("mining_zone_windows", [])),
+            pressure_overrides=payload.get("pressure_table"),
         )
         notified.append("burst_safety_gate")
     if journal_service is not None:

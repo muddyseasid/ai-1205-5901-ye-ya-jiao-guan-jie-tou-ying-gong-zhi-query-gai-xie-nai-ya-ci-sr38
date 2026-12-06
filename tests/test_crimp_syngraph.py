@@ -79,3 +79,72 @@ class TestCrimpSyngraph(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestDashAwarePressureGuard(unittest.TestCase):
+    """Pressure floors are read at the queried bore, not a single graph-wide rating."""
+
+    def _svc(self, table, edges):
+        from hydraulic_hose_query.pressure_class_norm import PressureClassNormService
+
+        press = PressureClassNormService(pressure_overrides=table, edition_id="ed-dash", config_hash="hdash")
+        return CrimpSyngraphService(edges, edition_id="ed-dash", config_hash="hdash", pressure_service=press)
+
+    def test_cross_dash_same_series_downrate_is_blocked(self) -> None:
+        """4SH 42 MPa at bore 12 collapses to 38 MPa at bore 16 -> the swap must be blocked."""
+        table = {
+            "EN856_4SH": {"working_mpa": {"12": 42.0, "16": 38.0}, "burst_ratio": 4.0, "min_impulse_cycles": 500000},
+        }
+        edges = [
+            {"src": "EN856_4SH", "dst": "EN856_4SH_16", "relation": "SAME_SERIES", "weight": 0.95,
+             "src_mpa": 42.0, "dst_mpa": 38.0},
+        ]
+        # Model the bore-16 edition rating explicitly on the target node so the guard can read it.
+        table["EN856_4SH_16"] = {"working_mpa": {"16": 38.0}, "burst_ratio": 4.0}
+        svc = self._svc(table, edges)
+        tree = svc.expand_terms(["EN856_4SH"], required_mpa=42.0, query_dash="16")
+        terminals = {b.terminal_node for b in tree.branches}
+        self.assertNotIn("EN856_4SH_16", terminals)
+        self.assertTrue(any(r.target_node == "EN856_4SH_16" for r in tree.blocked_downrates))
+
+    def test_series_missing_queried_dash_is_not_same_dash_substitute(self) -> None:
+        """A series with no rating for the queried bore may only be a cross-bore clue."""
+        table = {
+            "EN856_4SH": {"working_mpa": {"12": 42.0, "16": 38.0}, "burst_ratio": 4.0, "min_impulse_cycles": 500000},
+            "EN856_4SP": {"working_mpa": {"16": 45.0}, "burst_ratio": 4.0},  # no bore-12 rating
+        }
+        edges = [
+            {"src": "EN856_4SH", "dst": "EN856_4SP", "relation": "ALIAS", "weight": 0.9, "src_mpa": 42.0, "dst_mpa": 45.0},
+        ]
+        svc = self._svc(table, edges)
+        tree = svc.expand_terms(["EN856_4SH"], required_mpa=42.0, query_dash="12")
+        self.assertTrue(all(not b.is_same_dash for b in tree.branches))
+        self.assertTrue(all(b.dash_spec_missing for b in tree.branches))
+
+    def test_same_dash_sufficient_uprate_is_kept(self) -> None:
+        """An adequate same-bore uprate stays a same-dash substitute."""
+        table = {
+            "EN856_4SH": {"working_mpa": {"12": 42.0}, "burst_ratio": 4.0, "min_impulse_cycles": 500000},
+            "SAE100R13": {"working_mpa": {"12": 42.0}, "burst_ratio": 4.0},
+        }
+        edges = [
+            {"src": "EN856_4SH", "dst": "SAE100R13", "relation": "EQUIV", "weight": 0.96, "src_mpa": 42.0, "dst_mpa": 42.0},
+        ]
+        svc = self._svc(table, edges)
+        tree = svc.expand_terms(["EN856_4SH"], required_mpa=42.0, query_dash="12")
+        self.assertEqual(len(tree.branches), 1)
+        self.assertTrue(tree.branches[0].is_same_dash)
+        self.assertEqual(tree.branches[0].target_mpa, 42.0)
+
+    def test_receipts_carry_active_edition_and_bore(self) -> None:
+        table = {"EN856_4SH": {"working_mpa": {"12": 42.0}, "burst_ratio": 4.0}, "EN853_1SN": {"working_mpa": {"12": 10.5}, "burst_ratio": 4.0}}
+        edges = [
+            {"src": "EN856_4SH", "dst": "EN853_1SN", "relation": "WRONG_SUB", "weight": 0.85, "src_mpa": 42.0, "dst_mpa": 10.5},
+        ]
+        svc = self._svc(table, edges)
+        tree = svc.expand_terms(["EN856_4SH"], required_mpa=42.0, query_dash="12")
+        self.assertEqual(len(tree.blocked_downrates), 1)
+        receipt = tree.blocked_downrates[0]
+        self.assertEqual(receipt.edition_id, "ed-dash")
+        self.assertEqual(receipt.config_hash, "hdash")
+        self.assertEqual(receipt.query_dash, "12")

@@ -2,22 +2,76 @@
 
 from __future__ import annotations
 
-from .contracts import PressureEnvelope, PressureNormalizationResult, SeriesSpec
+from typing import Any, Mapping
+
+from .contracts import (
+    PressureEnvelope,
+    PressureNormalizationResult,
+    PressureTableSnapshot,
+    SeriesSpec,
+)
 from .pressure_mapper import (
     DEFAULT_BURST_RATIO,
-    SERIES_PRESSURE_TABLE,
     canonicalize_series_name,
     convert_to_envelope,
     infer_min_compliant_series,
-    lookup_series_spec,
+    normalize_dash,
+    normalize_pressure_table,
 )
+
+_EMPTY_TABLE: dict[str, Any] = {}
+
+
+def _plain_table(snapshot: PressureTableSnapshot) -> dict[str, Any]:
+    return snapshot.to_dict()["table"] if snapshot.table else _EMPTY_TABLE
 
 
 class PressureClassNormService:
-    """Normalizes working pressure units and resolves EN/SAE 4:1 burst pressure envelopes."""
+    """Normalizes working pressure units and resolves EN/SAE 4:1 burst pressure envelopes.
 
-    def __init__(self, pressure_overrides: dict[str, dict[str, object]] | None = None) -> None:
-        self._overrides = pressure_overrides
+    A dictionary edition may hot-swap the whole pressure table via ``invalidate_edition``.
+    Every query reads from a single :class:`PressureTableSnapshot` captured up front so a
+    concurrent deploy/rollback cannot mix two pressure tables inside one query.
+    """
+
+    def __init__(
+        self,
+        pressure_overrides: Mapping[str, Mapping[str, Any]] | None = None,
+        edition_id: str = "builtin",
+        config_hash: str = "builtin",
+    ) -> None:
+        self._overrides = dict(pressure_overrides) if pressure_overrides is not None else None
+        self._active_edition_id = edition_id
+        self._active_config_hash = config_hash
+        self._snapshot = self._build_snapshot()
+
+    def _build_snapshot(self) -> PressureTableSnapshot:
+        return normalize_pressure_table(self._overrides, self._active_edition_id, self._active_config_hash)
+
+    @property
+    def active_edition_id(self) -> str:
+        return self._active_edition_id
+
+    @property
+    def active_config_hash(self) -> str:
+        return self._active_config_hash
+
+    def snapshot(self) -> PressureTableSnapshot:
+        """Return the currently pinned pressure table for a query/subsystem snapshot."""
+        return self._snapshot
+
+    def invalidate_edition(
+        self,
+        edition_id: str,
+        config_hash: str,
+        pressure_table: Mapping[str, Mapping[str, Any]] | None = None,
+    ) -> None:
+        """Atomically switch the pressure table to the newly activated dictionary edition."""
+        self._active_edition_id = edition_id
+        self._active_config_hash = config_hash
+        if pressure_table is not None:
+            self._overrides = dict(pressure_table)
+        self._snapshot = self._build_snapshot()
 
     def normalize(
         self,
@@ -25,11 +79,15 @@ class PressureClassNormService:
         dash: str | None = None,
         pressure_value: float | None = None,
         pressure_unit: str | None = None,
+        snapshot: PressureTableSnapshot | None = None,
     ) -> PressureNormalizationResult:
         warnings: list[str] = []
         canon_series = canonicalize_series_name(series) if series else None
-        resolved_dash = dash.strip().lstrip("-").zfill(2) if dash else "12"
-        spec = lookup_series_spec(canon_series, resolved_dash, self._overrides) if canon_series else None
+        resolved_dash = normalize_dash(dash) if dash else "12"
+        snap = snapshot or self._snapshot
+        spec: SeriesSpec | None = None
+        if canon_series:
+            spec = snap.lookup_spec(canon_series, resolved_dash)
 
         envelope: PressureEnvelope | None = None
         if pressure_value is not None and pressure_unit is not None:
@@ -61,21 +119,39 @@ class PressureClassNormService:
             warnings=tuple(warnings),
         )
 
-    def resolve_series_mpa(self, series: str, dash: str = "12") -> float | None:
-        spec = lookup_series_spec(series, dash, self._overrides)
-        if spec is not None:
-            return spec.working_mpa
+    def resolve_series_mpa(
+        self,
+        series: str,
+        dash: str | None = None,
+        snapshot: PressureTableSnapshot | None = None,
+    ) -> float | None:
+        """Resolve a series working pressure at the given dash from a pinned snapshot.
+
+        Without an explicit dash, falls back to the series' highest rated dash (legacy
+        behaviour used only for coarse downrate guarding, never for same-dash matching).
+        """
+        snap = snapshot or self._snapshot
+        if dash is not None:
+            return snap.lookup_mpa(series, dash)
         canon = canonicalize_series_name(series)
-        entry = (self._overrides or SERIES_PRESSURE_TABLE).get(canon)
-        if not entry:
+        entry = snap.table.get(canon)
+        if entry is None:
             return None
         mpa_map = entry.get("working_mpa", {})
-        if isinstance(mpa_map, dict) and mpa_map:
+        if isinstance(mpa_map, Mapping) and mpa_map:
             return max(float(v) for v in mpa_map.values())
         return None
 
-    def recommend_compliant_series(self, required_working_mpa: float, dash: str = "12") -> list[SeriesSpec]:
-        return infer_min_compliant_series(required_working_mpa, dash=dash)
+    def recommend_compliant_series(
+        self,
+        required_working_mpa: float,
+        dash: str = "12",
+        snapshot: PressureTableSnapshot | None = None,
+    ) -> list[SeriesSpec]:
+        snap = snapshot or self._snapshot
+        return infer_min_compliant_series(
+            required_working_mpa, dash=dash, table=_plain_table(snap)
+        )
 
     @staticmethod
     def is_downrate(source_mpa: float, target_mpa: float, tolerance: float = 1e-6) -> bool:
